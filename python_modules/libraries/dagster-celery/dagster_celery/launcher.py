@@ -300,6 +300,11 @@ class CeleryRunLauncher(RunLauncher, ConfigurableClass):
         # partitioned, and it must be given the chance to shut the run down
         # cleanly rather than be killed mid-write.
         prior_task_id = run.tags.get(DAGSTER_CELERY_TASK_ID_TAG)
+        # Asked before the revoke: Request.terminate empties the worker's request
+        # tables at once, so after it the inventory reports the task gone either way.
+        prior_task_gone = (
+            prior_task_id is not None and self._task_found_in_fleet(prior_task_id) is False
+        )
         if prior_task_id:
             try:
                 prior_result: AsyncResult = self.celery.AsyncResult(prior_task_id)
@@ -311,6 +316,9 @@ class CeleryRunLauncher(RunLauncher, ConfigurableClass):
                     run.run_id,
                     exc_info=True,
                 )
+
+        if prior_task_gone:
+            self._free_dead_worker_concurrency_slots(run)
 
         args = ResumeRunArgs(
             job_origin=job_origin,
@@ -329,6 +337,46 @@ class CeleryRunLauncher(RunLauncher, ConfigurableClass):
             task_signature=task_signature,
             routing_key=TASK_RESUME_JOB_NAME,
         )
+
+    def _free_dead_worker_concurrency_slots(self, run: DagsterRun) -> None:
+        """Release the pool slots the dead worker's steps still hold.
+
+        Dagster frees a run's claimed slots only after the run ends
+        (``free_slots_after_run_end_seconds``). A step killed mid-execution keeps
+        its claim, so the resumed worker re-plans the steps and waits on the slot
+        its own run holds, until the run ends. With a pool limit of 1 that also
+        blocks every other run of the pool. Only called once the fleet answered
+        and nobody holds the prior task, so no step of the dead worker can still
+        be running. Best-effort: a failure here must not block the resume.
+        """
+        storage = self._instance.event_log_storage
+        try:
+            if not storage.supports_global_concurrency_limits:
+                return
+            claimed = [
+                slot.step_key
+                for key in storage.get_concurrency_keys()
+                for slot in storage.get_concurrency_info(key).claimed_slots
+                if slot.run_id == run.run_id
+            ]
+            # Also drops the dead worker's pending-step rows; the resumed worker
+            # enqueues its own when it reaches each step.
+            storage.free_concurrency_slots_for_run(run.run_id)
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Failed to free concurrency slots before resuming run %s.",
+                run.run_id,
+                exc_info=True,
+            )
+            return
+
+        if claimed:
+            self._instance.report_engine_event(
+                "Freed the concurrency slots held by the dead run worker's steps.",
+                run,
+                EngineEventData({"Steps": ", ".join(sorted(claimed))}),
+                cls=self.__class__,
+            )
 
     def _launch_celery_task_run(
         self,
