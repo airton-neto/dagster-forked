@@ -302,9 +302,7 @@ class CeleryRunLauncher(RunLauncher, ConfigurableClass):
         prior_task_id = run.tags.get(DAGSTER_CELERY_TASK_ID_TAG)
         # Asked before the revoke: Request.terminate empties the worker's request
         # tables at once, so after it the inventory reports the task gone either way.
-        prior_task_gone = (
-            prior_task_id is not None and self._task_found_in_fleet(prior_task_id) is False
-        )
+        prior_task_gone = bool(prior_task_id) and self._tagged_worker_lost_task(run, prior_task_id)
         if prior_task_id:
             try:
                 prior_result: AsyncResult = self.celery.AsyncResult(prior_task_id)
@@ -345,9 +343,11 @@ class CeleryRunLauncher(RunLauncher, ConfigurableClass):
         (``free_slots_after_run_end_seconds``). A step killed mid-execution keeps
         its claim, so the resumed worker re-plans the steps and waits on the slot
         its own run holds, until the run ends. With a pool limit of 1 that also
-        blocks every other run of the pool. Only called once the fleet answered
-        and nobody holds the prior task, so no step of the dead worker can still
-        be running. Best-effort: a failure here must not block the resume.
+        blocks every other run of the pool. Only called once the worker that ran
+        the prior task answered the inventory without it (see
+        ``_tagged_worker_lost_task``). The freed slots go to the runs already
+        pending on the pool first; the resumed run re-enqueues behind them.
+        Best-effort: a failure here must not block the resume.
         """
         storage = self._instance.event_log_storage
         try:
@@ -362,21 +362,56 @@ class CeleryRunLauncher(RunLauncher, ConfigurableClass):
             # Also drops the dead worker's pending-step rows; the resumed worker
             # enqueues its own when it reaches each step.
             storage.free_concurrency_slots_for_run(run.run_id)
+            if claimed:
+                self._instance.report_engine_event(
+                    "Freed the concurrency slots held by the dead run worker's steps.",
+                    run,
+                    EngineEventData({"Steps": ", ".join(sorted(claimed))}),
+                    cls=self.__class__,
+                )
         except Exception:
             logging.getLogger(__name__).warning(
                 "Failed to free concurrency slots before resuming run %s.",
                 run.run_id,
                 exc_info=True,
             )
-            return
 
-        if claimed:
-            self._instance.report_engine_event(
-                "Freed the concurrency slots held by the dead run worker's steps.",
-                run,
-                EngineEventData({"Steps": ", ".join(sorted(claimed))}),
-                cls=self.__class__,
+    def _tagged_worker_lost_task(self, run: DagsterRun, task_id: str) -> bool:
+        """Did the worker that ran ``task_id`` answer the inventory without it?
+
+        Stricter than ``_task_found_in_fleet() is False``, which a reply from any
+        other worker satisfies: a worker partitioned from the broker sends no
+        reply, so a step it still runs would look gone. Here the worker named in
+        the run's hostname tag must itself reply, without the task: either the
+        same worker after its child died, or, with one pod per StatefulSet
+        identity, a restarted pod that replaced the one that ran it. No tag, no
+        reply from that hostname, or an inventory error all return False.
+        """
+        hostname = run.tags.get(DAGSTER_CELERY_WORKER_HOSTNAME_TAG)
+        if not hostname:
+            return False
+        try:
+            with self._control_app() as app:
+                inspector = app.control.inspect(timeout=self.ping_timeout)
+                active = inspector.active() or {}
+                reserved = inspector.reserved() or {}
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Inventory for task %s failed before resuming run %s.",
+                task_id,
+                run.run_id,
+                exc_info=True,
             )
+            return False
+
+        if hostname not in active and hostname not in reserved:
+            return False
+        return not any(
+            task.get("id") == task_id
+            for inventory in (active, reserved)
+            for tasks in inventory.values()
+            for task in tasks or ()
+        )
 
     def _launch_celery_task_run(
         self,
