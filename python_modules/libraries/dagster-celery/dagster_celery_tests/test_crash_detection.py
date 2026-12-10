@@ -44,6 +44,7 @@ def launcher(mock_celery_app):
         obj.default_queue = "dagster"
         obj.worker_health_confirmation_cycles = 3
         obj.ping_timeout = 2.0
+        obj.free_concurrency_slots_on_resume = False
         obj._worker_health_strikes = {}  # noqa: SLF001
         # Control-plane calls go through a short-lived app; unit tests route them
         # back to the shared mock app.
@@ -201,10 +202,18 @@ class TestResumeRunRevokesPriorTask:
 
 class TestResumeRunFreesDeadWorkerSlots:
     """A step killed with its worker keeps its pool claim until the run ends, so
-    the resumed worker would wait on its own run's slot. resume_run frees the
-    run's slots, but only when the worker named in the run's hostname tag
-    answers the inventory without the prior task.
+    the resumed worker would wait on its own run's slot. With
+    free_concurrency_slots_on_resume set, resume_run frees the run's slots, but
+    only when the worker named in the run's hostname tag answers query_task
+    without the prior task and no other worker holds it.
     """
+
+    HOSTNAME = "celery@worker-pod-1"
+    TASK_ID = "test-task-123"
+
+    @pytest.fixture(autouse=True)
+    def _enable(self, launcher):
+        launcher.free_concurrency_slots_on_resume = True
 
     def _storage(self, launcher, claimed_steps=("step_a",)):
         storage = launcher._instance.event_log_storage  # noqa: SLF001
@@ -215,11 +224,20 @@ class TestResumeRunFreesDeadWorkerSlots:
         ] + [ClaimedSlotInfo(run_id="other-run", step_key="other_step")]
         return storage
 
-    def _run(self, task_id="test-task-123", hostname="celery@worker-pod-1"):
+    def _run(self, task_id=TASK_ID, hostname=HOSTNAME):
         run = _make_run(task_id=task_id)
         if hostname is not None:
             run.tags[DAGSTER_CELERY_WORKER_HOSTNAME_TAG] = hostname
         return run
+
+    def _owner_lost_task(self, mock_celery_app):
+        """The tagged worker answers query_task without the task, and the fleet
+        answers without it too.
+        """
+        inspector = mock_celery_app.control.inspect.return_value
+        inspector.query_task.return_value = {self.HOSTNAME: {}}
+        _fleet_empty(mock_celery_app)
+        return inspector
 
     def _resume(self, launcher, run, order_tracker=None):
         context = ResumeRunContext(dagster_run=run, workspace=None, resume_attempt_number=1)
@@ -234,9 +252,9 @@ class TestResumeRunFreesDeadWorkerSlots:
             launcher.resume_run(context)
         return mock_launch
 
-    def test_frees_slots_when_tagged_worker_answers_without_task(self, launcher, mock_celery_app):
+    def test_frees_slots_when_owner_lost_task(self, launcher, mock_celery_app):
         storage = self._storage(launcher)
-        _fleet_empty(mock_celery_app)
+        self._owner_lost_task(mock_celery_app)
 
         self._resume(launcher, self._run())
 
@@ -244,42 +262,103 @@ class TestResumeRunFreesDeadWorkerSlots:
         event_data = launcher._instance.report_engine_event.call_args.args[2]  # noqa: SLF001
         assert event_data.metadata["Steps"].value == "step_a"
 
-    def test_keeps_slots_when_tagged_worker_is_silent(self, launcher, mock_celery_app):
-        """Other workers answering without the task is not enough: a worker
-        partitioned from the broker sends no reply while its step still runs.
-        """
-        storage = self._storage(launcher)
-        _fleet_empty(mock_celery_app)
+    def test_queries_the_tagged_worker_only(self, launcher, mock_celery_app):
+        self._storage(launcher)
+        inspector = self._owner_lost_task(mock_celery_app)
 
-        self._resume(launcher, self._run(hostname="celery@partitioned-pod"))
+        self._resume(launcher, self._run())
+
+        assert any(
+            c.kwargs.get("destination") == [self.HOSTNAME]
+            for c in mock_celery_app.control.inspect.call_args_list
+        )
+        inspector.query_task.assert_called_once_with(self.TASK_ID)
+
+    def test_disabled_by_default(self, launcher, mock_celery_app):
+        """Off unless configured: with an executor that runs steps outside the run
+        worker, steps can outlive it and still hold their slots legitimately.
+        """
+        launcher.free_concurrency_slots_on_resume = False
+        storage = self._storage(launcher)
+        inspector = self._owner_lost_task(mock_celery_app)
+
+        self._resume(launcher, self._run())
 
         storage.free_concurrency_slots_for_run.assert_not_called()
+        inspector.query_task.assert_not_called()
 
-    def test_keeps_slots_when_fleet_holds_task(self, launcher, mock_celery_app):
+    def test_config_default_is_off(self):
+        field = CeleryRunLauncher.config_type()["free_concurrency_slots_on_resume"]
+        assert field.default_value is False
+
+    def test_keeps_slots_when_owner_silent_but_reserved_answers(self, launcher, mock_celery_app):
+        """Partial reply: active() times out while the owner answers reserved()
+        with an empty list. A running task is never in reserved(), so that reply
+        says nothing about it.
+        """
         storage = self._storage(launcher)
         inspector = mock_celery_app.control.inspect.return_value
-        inspector.active.return_value = {
-            "celery@worker-pod-1": [{"id": "test-task-123", "args": "[]", "kwargs": "{}"}]
-        }
-        inspector.reserved.return_value = {}
+        inspector.query_task.return_value = None
+        inspector.active.return_value = None
+        inspector.reserved.return_value = {self.HOSTNAME: []}
 
         self._resume(launcher, self._run())
 
         storage.free_concurrency_slots_for_run.assert_not_called()
 
-    def test_keeps_slots_when_fleet_inconclusive(self, launcher, mock_celery_app):
+    def test_keeps_slots_when_only_other_workers_answer(self, launcher, mock_celery_app):
+        """A worker partitioned from the broker sends no reply while its step
+        still runs.
+        """
         storage = self._storage(launcher)
         inspector = mock_celery_app.control.inspect.return_value
+        inspector.query_task.return_value = {"celery@other-pod": {}}
+        _fleet_empty(mock_celery_app)
+
+        self._resume(launcher, self._run())
+
+        storage.free_concurrency_slots_for_run.assert_not_called()
+
+    @pytest.mark.parametrize("state", ["active", "reserved"])
+    def test_keeps_slots_when_owner_holds_task(self, launcher, mock_celery_app, state):
+        storage = self._storage(launcher)
+        inspector = self._owner_lost_task(mock_celery_app)
+        inspector.query_task.return_value = {
+            self.HOSTNAME: {self.TASK_ID: [state, {"id": self.TASK_ID}]}
+        }
+
+        self._resume(launcher, self._run())
+
+        storage.free_concurrency_slots_for_run.assert_not_called()
+
+    def test_keeps_slots_when_task_found_elsewhere(self, launcher, mock_celery_app):
+        storage = self._storage(launcher)
+        inspector = self._owner_lost_task(mock_celery_app)
+        inspector.active.return_value = {
+            "celery@other-pod": [{"id": self.TASK_ID, "args": "[]", "kwargs": "{}"}]
+        }
+
+        self._resume(launcher, self._run())
+
+        storage.free_concurrency_slots_for_run.assert_not_called()
+
+    def test_frees_when_owner_lost_task_and_fleet_inconclusive(self, launcher, mock_celery_app):
+        """The owner's own answer is the evidence; the fleet check only vetoes a
+        task it finds elsewhere.
+        """
+        storage = self._storage(launcher)
+        inspector = self._owner_lost_task(mock_celery_app)
         inspector.active.return_value = None
         inspector.reserved.return_value = None
 
         self._resume(launcher, self._run())
 
-        storage.free_concurrency_slots_for_run.assert_not_called()
+        storage.free_concurrency_slots_for_run.assert_called_once_with("test-run-id")
 
-    def test_keeps_slots_when_inventory_raises(self, launcher, mock_celery_app):
+    def test_keeps_slots_when_query_task_raises(self, launcher, mock_celery_app):
         storage = self._storage(launcher)
-        mock_celery_app.control.inspect.return_value.active.side_effect = Exception("down")
+        inspector = self._owner_lost_task(mock_celery_app)
+        inspector.query_task.side_effect = Exception("broker down")
 
         mock_launch = self._resume(launcher, self._run())
 
@@ -288,11 +367,9 @@ class TestResumeRunFreesDeadWorkerSlots:
 
     @pytest.mark.parametrize("task_id", [None, ""])
     def test_keeps_slots_without_prior_task_id(self, launcher, mock_celery_app, task_id):
-        """An empty tag is a missing tag, as in the health check: the inventory
-        can never hold a task with id "", so it would always read as gone.
-        """
+        """An empty tag is a missing tag, as in the health check."""
         storage = self._storage(launcher)
-        _fleet_empty(mock_celery_app)
+        self._owner_lost_task(mock_celery_app)
         run = self._run()
         if task_id is None:
             del run.tags[DAGSTER_CELERY_TASK_ID_TAG]
@@ -305,31 +382,32 @@ class TestResumeRunFreesDeadWorkerSlots:
 
     def test_keeps_slots_without_hostname_tag(self, launcher, mock_celery_app):
         storage = self._storage(launcher)
-        _fleet_empty(mock_celery_app)
+        self._owner_lost_task(mock_celery_app)
 
         self._resume(launcher, self._run(hostname=None))
 
         storage.free_concurrency_slots_for_run.assert_not_called()
 
-    def test_inventory_checked_before_revoke(self, launcher, mock_celery_app):
-        """After the revoke the worker's request tables are empty whether or not
-        the child died, so an inventory taken then would always read as gone.
+    def test_owner_queried_before_revoke(self, launcher, mock_celery_app):
+        """After the revoke the worker's request table is empty whether or not
+        the child died, so a query made then would always read as gone.
         """
         self._storage(launcher)
-        _fleet_empty(mock_celery_app)
+        inspector = self._owner_lost_task(mock_celery_app)
         order_tracker = MagicMock()
-        inspector = mock_celery_app.control.inspect.return_value
+        order_tracker.attach_mock(inspector.query_task, "query")
         order_tracker.attach_mock(inspector.active, "inventory")
         order_tracker.attach_mock(mock_celery_app.AsyncResult.return_value.revoke, "revoke")
 
         self._resume(launcher, self._run())
 
         call_names = [name for name, _args, _kwargs in order_tracker.mock_calls]
+        assert call_names.index("query") < call_names.index("revoke")
         assert call_names.index("inventory") < call_names.index("revoke")
 
     def test_frees_before_launching(self, launcher, mock_celery_app):
         storage = self._storage(launcher)
-        _fleet_empty(mock_celery_app)
+        self._owner_lost_task(mock_celery_app)
         order_tracker = MagicMock()
         order_tracker.attach_mock(storage.free_concurrency_slots_for_run, "free")
 
@@ -340,7 +418,7 @@ class TestResumeRunFreesDeadWorkerSlots:
 
     def test_no_engine_event_when_run_held_no_slot(self, launcher, mock_celery_app):
         storage = self._storage(launcher, claimed_steps=())
-        _fleet_empty(mock_celery_app)
+        self._owner_lost_task(mock_celery_app)
 
         self._resume(launcher, self._run())
 
@@ -350,7 +428,7 @@ class TestResumeRunFreesDeadWorkerSlots:
     def test_storage_failure_does_not_block_resume(self, launcher, mock_celery_app):
         storage = self._storage(launcher)
         storage.free_concurrency_slots_for_run.side_effect = Exception("db down")
-        _fleet_empty(mock_celery_app)
+        self._owner_lost_task(mock_celery_app)
 
         mock_launch = self._resume(launcher, self._run())
 
@@ -359,7 +437,7 @@ class TestResumeRunFreesDeadWorkerSlots:
     def test_engine_event_failure_does_not_block_resume(self, launcher, mock_celery_app):
         self._storage(launcher)
         launcher._instance.report_engine_event.side_effect = Exception("db down")  # noqa: SLF001
-        _fleet_empty(mock_celery_app)
+        self._owner_lost_task(mock_celery_app)
 
         mock_launch = self._resume(launcher, self._run())
 
