@@ -116,6 +116,7 @@ class CeleryRunLauncher(RunLauncher, ConfigurableClass):
         inst_data: ConfigurableClassData | None = None,
         worker_health_confirmation_cycles: int | None = None,
         ping_timeout: float | None = None,
+        free_concurrency_slots_on_resume: bool | None = None,
     ) -> None:
         self._inst_data = check.opt_inst_param(inst_data, "inst_data", ConfigurableClassData)
 
@@ -133,6 +134,11 @@ class CeleryRunLauncher(RunLauncher, ConfigurableClass):
         )
         self.ping_timeout = check.opt_float_param(
             ping_timeout, "ping_timeout", default=DEFAULT_PING_TIMEOUT_SECONDS
+        )
+        self.free_concurrency_slots_on_resume = check.opt_bool_param(
+            free_concurrency_slots_on_resume,
+            "free_concurrency_slots_on_resume",
+            default=False,
         )
         # Consecutive soft-failure strikes per run_id, held in the (long-lived)
         # monitoring daemon process.
@@ -300,6 +306,13 @@ class CeleryRunLauncher(RunLauncher, ConfigurableClass):
         # partitioned, and it must be given the chance to shut the run down
         # cleanly rather than be killed mid-write.
         prior_task_id = run.tags.get(DAGSTER_CELERY_TASK_ID_TAG)
+        # Asked before the revoke: Request.terminate empties the worker's request
+        # tables at once, so after it the inventory reports the task gone either way.
+        prior_task_gone = (
+            self.free_concurrency_slots_on_resume
+            and bool(prior_task_id)
+            and self._tagged_worker_lost_task(run, prior_task_id)
+        )
         if prior_task_id:
             try:
                 prior_result: AsyncResult = self.celery.AsyncResult(prior_task_id)
@@ -311,6 +324,9 @@ class CeleryRunLauncher(RunLauncher, ConfigurableClass):
                     run.run_id,
                     exc_info=True,
                 )
+
+        if prior_task_gone:
+            self._free_dead_worker_concurrency_slots(run)
 
         args = ResumeRunArgs(
             job_origin=job_origin,
@@ -329,6 +345,88 @@ class CeleryRunLauncher(RunLauncher, ConfigurableClass):
             task_signature=task_signature,
             routing_key=TASK_RESUME_JOB_NAME,
         )
+
+    def _free_dead_worker_concurrency_slots(self, run: DagsterRun) -> None:
+        """Release the pool slots the dead worker's steps still hold.
+
+        Dagster frees a run's claimed slots only after the run ends
+        (``free_slots_after_run_end_seconds``). A step killed mid-execution keeps
+        its claim, so the resumed worker re-plans the steps and waits on the slot
+        its own run holds, until the run ends. With a pool limit of 1 that also
+        blocks every other run of the pool. Only called when
+        ``free_concurrency_slots_on_resume`` is set, which asserts that every
+        step runs inside the run worker process (``in_process_executor``), and
+        once the worker that ran the prior task answered that it no longer
+        holds it (see ``_tagged_worker_lost_task``). The freed slots go to the
+        runs already pending on the pool first; the resumed run re-enqueues
+        behind them.
+        Best-effort: a failure here must not block the resume.
+        """
+        storage = self._instance.event_log_storage
+        try:
+            if not storage.supports_global_concurrency_limits:
+                return
+            claimed = [
+                slot.step_key
+                for key in storage.get_concurrency_keys()
+                for slot in storage.get_concurrency_info(key).claimed_slots
+                if slot.run_id == run.run_id
+            ]
+            # Also drops the dead worker's pending-step rows; the resumed worker
+            # enqueues its own when it reaches each step.
+            storage.free_concurrency_slots_for_run(run.run_id)
+            if claimed:
+                self._instance.report_engine_event(
+                    "Freed the concurrency slots held by the dead run worker's steps.",
+                    run,
+                    EngineEventData({"Steps": ", ".join(sorted(claimed))}),
+                    cls=self.__class__,
+                )
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Failed to free concurrency slots before resuming run %s.",
+                run.run_id,
+                exc_info=True,
+            )
+
+    def _tagged_worker_lost_task(self, run: DagsterRun, task_id: str) -> bool:
+        """Did the worker that ran ``task_id`` answer that it no longer holds it?
+
+        The worker named in the run's hostname tag must itself answer
+        ``query_task``, and its answer must not contain the task: either the same
+        worker after its child died, or, with one pod per StatefulSet identity, a
+        restarted pod that replaced the one that ran it. ``query_task`` reads the
+        worker's whole request table (active and reserved) in one reply, so a
+        task moving from reserved to active cannot slip between two snapshots,
+        and a silent or partitioned owner never counts as an answer. The fleet
+        inventory is then asked too, so a task found on any other worker keeps
+        the claims. No tag, no reply from that hostname, or an error all return
+        False.
+        """
+        hostname = run.tags.get(DAGSTER_CELERY_WORKER_HOSTNAME_TAG)
+        if not hostname:
+            return False
+        try:
+            with self._control_app() as app:
+                inspector = app.control.inspect(
+                    destination=[hostname],
+                    timeout=self.ping_timeout,
+                )
+                reply = inspector.query_task(task_id)
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "query_task for task %s failed before resuming run %s.",
+                task_id,
+                run.run_id,
+                exc_info=True,
+            )
+            return False
+
+        if not isinstance(reply, dict) or not isinstance(reply.get(hostname), dict):
+            return False
+        if task_id in reply[hostname]:
+            return False
+        return self._task_found_in_fleet(task_id) is not True
 
     def _launch_celery_task_run(
         self,
@@ -962,6 +1060,22 @@ class CeleryRunLauncher(RunLauncher, ConfigurableClass):
                     "Seconds to wait for a worker's reply to the health-check ping."
                     " An empty reply is further corroborated against worker heartbeat"
                     " events before counting toward the failure strike threshold."
+                ),
+            ),
+            "free_concurrency_slots_on_resume": Field(
+                bool,
+                is_required=False,
+                default_value=False,
+                description=(
+                    "Before resuming a run whose worker died, free the concurrency"
+                    " slots its steps still hold, once the worker named in the run's"
+                    " hostname tag answers that it no longer holds the run task."
+                    " Dagster otherwise frees them only when the run ends, so the"
+                    " resumed run waits on its own run's slots. Only safe when every"
+                    " job launched here uses in_process_executor: with any executor"
+                    " that runs steps outside the run worker process (multiprocess,"
+                    " celery, k8s), steps can outlive the run worker and their slots"
+                    " would be released while they still run."
                 ),
             ),
         }

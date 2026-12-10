@@ -47,6 +47,7 @@ def launcher(mock_celery_app):
         obj.default_queue = "dagster"
         obj.worker_health_confirmation_cycles = 3
         obj.ping_timeout = 10.0
+        obj.free_concurrency_slots_on_resume = False
         obj._worker_health_strikes = {}  # noqa: SLF001
         obj._control_app = lambda: nullcontext(mock_celery_app)  # noqa: SLF001
         return obj
